@@ -24,6 +24,7 @@ import { llmProviderChain } from './llm';
 import { buildAuthUrl, exchangeCodeForIdentity } from './auth/google';
 import { setSessionCookie, clearSessionCookie, sessionCookieOptions, signSession } from './auth/session';
 import { attachUser, requireAuth } from './auth/middleware';
+import { SingleFlight } from './single-flight';
 
 const app = express();
 // Hosts like Render/Fly terminate TLS at their proxy and forward plain HTTP.
@@ -324,7 +325,7 @@ app.put('/api/profile', async (req, res) => {
 // a deliberate choice the user makes about spending their own quota.
 async function seedScoresForNewUser(userId: string, profile: Profile): Promise<void> {
   if (!profile.resumeText.trim()) return;
-  if (fetching.has(userId)) return;
+  if (fetching.has(userId) || fetchRuns.has(userId)) return;
   try {
     if ((await db.countScores(userId)) > 0) return;
     const pending = await db.unscoredJobs(userId);
@@ -352,6 +353,11 @@ async function seedScoresForNewUser(userId: string, profile: Profile): Promise<v
 // "a fetch is already in progress" to everybody else. Fine with one user, wrong
 // the moment a second signs up.
 const fetching = new Set<string>();
+
+// Fetch runs, one per user. A manual fetch that arrives while one is already in
+// flight (usually the scheduler's run right after the service wakes from sleep)
+// joins it and returns its result instead of answering 409.
+const fetchRuns = new SingleFlight<string, FetchResult>();
 
 interface FetchResult {
   sources: string[];
@@ -423,16 +429,15 @@ async function runFetchForUser(userId: string): Promise<FetchResult> {
 
 app.post('/api/fetch', async (req, res) => {
   const userId = req.userId!;
+  // Onboarding's first-scores seeding holds this lock; it isn't a fetch to join.
   if (fetching.has(userId)) return res.status(409).json({ error: 'A fetch is already in progress.' });
-  fetching.add(userId);
+  if (fetchRuns.has(userId)) console.log(`[fetch] user=${userId.slice(0, 8)} joined the run already in flight`);
   try {
-    const result = await runFetchForUser(userId);
+    const result = await fetchRuns.run(userId, () => runFetchForUser(userId));
     res.json(result);
   } catch (e: any) {
     console.error('fetch failed:', e);
     res.status(500).json({ error: 'Failed to fetch jobs', detail: e.message });
-  } finally {
-    fetching.delete(userId);
   }
 });
 
@@ -711,18 +716,15 @@ function startScheduler(): void {
         // Take only THIS user's lock, and skip them if they have a fetch of
         // their own running. A slow account must not stall everyone behind it,
         // and must never make another user's manual click return 409.
-        if (fetching.has(userId)) {
+        if (fetching.has(userId) || fetchRuns.has(userId)) {
           console.log(`[scheduler] user=${userId.slice(0, 8)} already fetching — skipping.`);
           continue;
         }
-        fetching.add(userId);
         try {
-          const r = await runFetchForUser(userId);
+          const r = await fetchRuns.run(userId, () => runFetchForUser(userId));
           console.log(`[scheduler] user=${userId.slice(0, 8)} sources=${r.sources.join(',') || 'none'} added=${r.added} scored=${r.scored} total=${r.total}`);
         } catch (e: any) {
           console.error(`[scheduler] fetch failed for user ${userId.slice(0, 8)}:`, e.message);
-        } finally {
-          fetching.delete(userId);
         }
       }
     } catch (e: any) {
