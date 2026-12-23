@@ -4,8 +4,10 @@ import { Config } from '../config';
 // Jooble aggregator API (free key on request at https://jooble.org/api/about).
 // Strong India coverage. POST { keywords, location } to /api/{key}.
 export async function fetchJoobleJobs(profile: Profile, config: Config): Promise<Job[]> {
-  const keywords = profile.roles.slice(0, 2).join(', ') || 'software engineer';
-  const location = profile.locations.find((l) => l.toLowerCase() !== 'remote') || 'India';
+  // One role, country-wide. Jooble returns zero for a city such as "Bangalore",
+  // which read as a healthy source with nothing to offer.
+  const keywords = profile.roles[0] || 'software engineer';
+  const location = config.adzunaCountry === 'in' ? 'India' : profile.locations[0] || '';
 
   const resp = await fetch(`https://jooble.org/api/${config.joobleApiKey}`, {
     method: 'POST',

@@ -23,6 +23,15 @@ CREATE TABLE IF NOT EXISTS jobs (
   created_at  TEXT NOT NULL
 );
 
+-- When a source last returned this posting. Jobs were never removed, so listings
+-- closed months ago kept ranking at the top. A posting its source has stopped
+-- returning is treated as closed (see ACTIVE in db/index.ts). Existing rows start
+-- from the day they were found; the next fetch refreshes the ones still open.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
+UPDATE jobs SET last_seen_at = created_at::timestamptz WHERE last_seen_at IS NULL;
+ALTER TABLE jobs ALTER COLUMN last_seen_at SET DEFAULT now();
+CREATE INDEX IF NOT EXISTS jobs_source_seen_idx ON jobs (source, last_seen_at DESC);
+
 CREATE TABLE IF NOT EXISTS profiles (
   user_id          UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   resume_text      TEXT NOT NULL DEFAULT '',

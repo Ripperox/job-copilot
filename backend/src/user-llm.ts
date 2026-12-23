@@ -55,5 +55,5 @@ export async function llmConfigForUser(
 
 // Strips every provider key so scoring degrades to the keyword heuristic.
 function withoutLLM(base: Config): Config {
-  return { ...base, cerebrasApiKey: '', geminiApiKey: '', groqApiKey: '', anthropicApiKey: '' };
+  return { ...base, nemotronApiKey: '', cerebrasApiKey: '', geminiApiKey: '', groqApiKey: '', anthropicApiKey: '' };
 }

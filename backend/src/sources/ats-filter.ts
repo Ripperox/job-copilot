@@ -14,28 +14,28 @@ import { Job } from '../types';
 const INDIA =
   /\b(india|bengaluru|bangalore|mumbai|pune|hyderabad|gurgaon|gurugram|delhi|noida|chennai|kolkata|ahmedabad)\b/i;
 
-// "Remote" alone is not enough — "Remote - US" is the most common form on these
-// boards and is useless here. Accept only genuinely open remote.
-const OPEN_REMOTE = /\bremote\b/i;
-const COUNTRY_LOCKED =
-  /\b(remote\s*[-–,(]?\s*)?(usa?|united states|u\.s\.?|north america|canada|latam|latin america|emea|europe|uk|united kingdom|ireland|germany|france|spain|netherlands|poland|portugal|brazil|argentina|mexico|colombia|australia|new zealand|japan|korea|china|taiwan|singapore|philippines|vietnam|thailand|indonesia|israel|uae|dubai|nigeria|kenya|south africa)\b/i;
-const GLOBAL = /\b(worldwide|global|anywhere|any location|remote[- ](global|worldwide|anywhere))\b/i;
+const GLOBAL = /\b(worldwide|global(?:ly)?|anywhere|any location)\b/i;
+const ASIA = /\b(apac|asia|asia[- ]pacific)\b/i;
+
+// Words that say HOW you work, not where. Whatever is left of a remote location
+// once these are gone is a place, and a named place is a restriction.
+const NOT_A_PLACE =
+  /\b(remote(?:ly)?|hybrid|fully|full|100|work(?:ing)?|from|home|wfh|first|friendly|only|flexible|eligible|distributed|position|role|or|and)\b/gi;
 
 /**
  * True when a posting is plausibly open to someone based in India.
  *
- * Order matters: an explicit India mention wins outright, then explicit
- * global-remote, and only then bare "remote" — but bare remote is rejected if
- * the same string names another country, which is how "Remote - United States"
- * gets excluded.
+ * India, worldwide and Asia-wide all qualify outright. Bare "Remote" qualifies
+ * only when it names nowhere else. This used to be a list of countries to reject,
+ * which let through every "Remote, San Francisco HQ" and "Remote - TX": there is
+ * no finishing a list of the world's cities.
  */
 export function openToIndia(location: string): boolean {
   const loc = (location || '').trim();
   if (!loc) return false;
-  if (INDIA.test(loc)) return true;
-  if (GLOBAL.test(loc)) return true;
-  if (OPEN_REMOTE.test(loc) && !COUNTRY_LOCKED.test(loc)) return true;
-  return false;
+  if (INDIA.test(loc) || GLOBAL.test(loc) || ASIA.test(loc)) return true;
+  if (!/\bremote\b/i.test(loc)) return false;
+  return !/\p{L}/u.test(loc.replace(NOT_A_PLACE, ' '));
 }
 
 /** Drops postings that nobody in India could take. */

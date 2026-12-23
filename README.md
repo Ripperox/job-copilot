@@ -55,9 +55,16 @@ gates run first:
 2. **Engineering-title gate** — sales/marketing/support roles from big company boards
    are skipped cheaply.
 
-Only the promising, right-level jobs reach the LLM. Result: **~500 jobs from 5
-sources scored in ~40s**, gracefully falling back to the heuristic per-job if the LLM
-errors or rate-limits.
+Every new job gets a keyword score straight away, so the list is usable as soon as a
+fetch lands. The best matches then go to the LLM in the background, up to
+`MAX_SCORE_PER_RUN` (120) per run, and their scores update as each verdict arrives.
+Anything the model did not reach is picked up on the next run.
+
+**If a model is retired, rate-limited or hangs**, the next one for that provider is
+tried automatically (see `FALLBACK_MODELS` in `backend/src/llm.ts`).
+
+**Closed jobs disappear.** A posting its source has stopped returning is hidden after
+7 days for company boards and 30 for aggregators, unless you are tracking it.
 
 ## Run it
 

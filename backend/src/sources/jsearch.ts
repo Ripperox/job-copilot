@@ -10,6 +10,7 @@ export async function fetchJSearchJobs(profile: Profile, config: Config): Promis
   const roles = (profile.roles.length ? profile.roles : ['software engineer']).slice(0, 3);
 
   const byId = new Map<string, Job>();
+  let failure = '';
   for (const role of roles) {
     const query = encodeURIComponent(`${role} in ${location}`);
     const url = `https://jsearch.p.rapidapi.com/search-v2?query=${query}&num_pages=${pages}&country=${country}&date_posted=month`;
@@ -21,7 +22,8 @@ export async function fetchJSearchJobs(profile: Profile, config: Config): Promis
         },
       });
       if (!resp.ok) {
-        console.error(`JSearch "${role}" ${resp.status}: ${await resp.text()}`);
+        failure = `JSearch ${resp.status}: ${(await resp.text()).slice(0, 200)}`;
+        console.error(failure);
         continue;
       }
       const data: any = await resp.json();
@@ -30,9 +32,11 @@ export async function fetchJSearchJobs(profile: Profile, config: Config): Promis
         byId.set(job.id, job);
       }
     } catch (e) {
-      console.error(`JSearch "${role}" failed:`, e);
+      failure = `JSearch failed: ${(e as Error)?.message ?? e}`;
+      console.error(failure);
     }
   }
+  if (!byId.size && failure) throw new Error(failure);
   return [...byId.values()];
 }
 

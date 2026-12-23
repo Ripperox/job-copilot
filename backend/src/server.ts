@@ -11,7 +11,7 @@ import { query, closePool } from './db/pool';
 import { applySchema } from './db/migrate';
 import { Job, Profile, Outreach, JobMeta, JOB_STATUSES, SalaryFloor } from './types';
 import { gatherJobs } from './sources';
-import { scoreJob } from './scoring';
+import { gateJob, heuristicScore, isKeywordOnly } from './scoring';
 import { scoreJobsBatched } from './batch-scoring';
 import { generateOutreach } from './outreach';
 import { llmProvider, llmComplete, isRateLimit } from './llm';
@@ -101,8 +101,10 @@ const limit = (windowMs: number, max: number, message: string) =>
   });
 
 app.use('/api/', limit(60_000, 120, 'Too many requests. Wait a moment and try again.'));
-app.use('/api/fetch', limit(10 * 60_000, 6, 'Fetches are limited to 6 per 10 minutes — each one spends scraping and model quota.'));
-app.use('/api/rescore', limit(60 * 60_000, 4, 'Re-scoring is limited to 4 per hour — it re-reads every job in your pool.'));
+// POST only: GET /rescore is the progress poll, and counting it ended every
+// re-score with a 429 seconds after it started.
+app.post('/api/fetch', limit(10 * 60_000, 6, 'Fetches are limited to 6 per 10 minutes — each one spends scraping and model quota.'));
+app.post('/api/rescore', limit(60 * 60_000, 4, 'Re-scoring is limited to 4 per hour — it re-reads every job in your pool.'));
 app.use('/api/auth/google', limit(15 * 60_000, 20, 'Too many sign-in attempts. Try again shortly.'));
 
 // Render polls this as the health check, so it must actually prove the process
@@ -263,6 +265,9 @@ app.put('/api/key', requireAuth, async (req, res) => {
 
   await db.setUserKey(req.userId!, encryptSecret(key, config.keyEncryptionSecret), maskKey(key), provider);
   res.json({ hasKey: true, mask: maskKey(key), provider, warning });
+  // Put the new key to work straight away on the best keyword matches.
+  const profile = await db.getProfile(req.userId!).catch(() => null);
+  if (profile?.resumeText.trim()) await startModelPass(req.userId!, profile, 'unread');
 });
 
 app.delete('/api/key', requireAuth, async (req, res) => {
@@ -333,12 +338,12 @@ async function seedScoresForNewUser(userId: string, profile: Profile): Promise<v
 
     fetching.add(userId);
     try {
-      const { config: llm } = await llmConfigForUser(userId, config);
-      const n = await scoreAndStore(userId, pending.slice(0, config.maxScorePerRun), profile, llm);
+      const n = await keywordScore(userId, pending, profile);
       console.log(`[onboarding] seeded ${n} scores for new user ${userId.slice(0, 8)}`);
     } finally {
       fetching.delete(userId);
     }
+    await startModelPass(userId, profile, 'unread');
   } catch (e) {
     console.error('[onboarding] could not seed scores:', e);
   }
@@ -365,40 +370,27 @@ interface FetchResult {
   scored: number;
   total: number;
   usedLLM: boolean;
+  /** Jobs the model is now reading in the background; follow GET /api/rescore. */
+  refining: number;
 }
 
-// Scores a set of jobs in as few LLM requests as possible and persists them.
-// scoreJobsBatched guarantees a result for every job, so the only thing that can
-// go wrong here is the database write.
-async function scoreAndStore(
-  userId: string,
-  jobs: Job[],
-  profile: Profile,
-  llm: typeof config,
-): Promise<number> {
-  if (!jobs.length) return 0;
-
-  const outcome = await scoreJobsBatched(jobs, profile, llm);
+// Scoring happens in two passes.
+//
+//   1. KEYWORD — every new job, at once, for free. The list is useful seconds
+//      after a fetch instead of after the model has worked through it.
+//   2. MODEL — in the background, best keyword matches first, up to
+//      maxScorePerRun. Free tiers allow a few hundred jobs a day, so the budget
+//      goes to the jobs most likely to be worth applying to.
+//
+// A job keeps its keyword score until the model reads it, and any later run picks
+// up where the last one stopped. Previously a keyword score was final, so one
+// exhausted quota or retired model left those jobs unread for good.
+async function keywordScore(userId: string, jobs: Job[], profile: Profile): Promise<number> {
   const scoredAt = new Date().toISOString();
-  let written = 0;
-
-  for (const [jobId, r] of outcome.results) {
-    try {
-      await db.setScore(userId, {
-        jobId, score: r.score, reason: r.reason, cvVariant: r.cvVariant, scoredAt,
-      });
-      written++;
-    } catch (e) {
-      console.error('could not store score for', jobId, e);
-    }
-  }
-
-  console.log(
-    `[scoring] user=${userId.slice(0, 8)} jobs=${jobs.length} ` +
-    `gated=${outcome.gated} batched=${outcome.batched} individual=${outcome.individual} ` +
-    `heuristic=${outcome.heuristic} llmRequests=${outcome.llmRequests}`,
-  );
-  return written;
+  return db.setScores(userId, jobs.map((job) => {
+    const r = gateJob(job, profile) ?? heuristicScore(job, profile);
+    return { jobId: job.id, score: r.score, reason: r.reason, cvVariant: r.cvVariant, scoredAt };
+  }));
 }
 
 async function runFetchForUser(userId: string): Promise<FetchResult> {
@@ -410,21 +402,11 @@ async function runFetchForUser(userId: string): Promise<FetchResult> {
   const gathered = await gatherJobs(profile, config);
   const added = await db.upsertJobs(gathered.jobs);
 
-  // Scoring runs on THIS user's own LLM key. Without one it degrades to the
-  // keyword heuristic rather than spending the operator's quota.
-  const { config: llm, hasKey } = await llmConfigForUser(userId, config);
-
-  // Bounded: see config.maxScorePerRun. The remainder is picked up next tick,
-  // which keeps a big import from eating the budget career-page extraction
-  // needs — extraction produces jobs no other source has.
   const pending = await db.unscoredJobs(userId);
-  const toScore = pending.slice(0, config.maxScorePerRun);
-  if (pending.length > toScore.length) {
-    console.log(`[score] ${pending.length} unscored; scoring ${toScore.length} this run, rest next tick`);
-  }
-  const scored = await scoreAndStore(userId, toScore, profile, llm);
+  const scored = await keywordScore(userId, pending, profile);
+  const { hasKey, queued } = await startModelPass(userId, profile, 'unread');
 
-  return { sources: gathered.sources, added, scored, total: await db.countJobs(), usedLLM: hasKey };
+  return { sources: gathered.sources, added, scored, total: await db.countJobs(), usedLLM: hasKey, refining: queued };
 }
 
 app.post('/api/fetch', async (req, res) => {
@@ -441,20 +423,10 @@ app.post('/api/fetch', async (req, res) => {
   }
 });
 
-// Re-scoring the whole pool, in the background.
-//
-// This used to score every job inside the HTTP request and return when it was
-// done. At 1,833 jobs that cannot finish: batched scoring paces itself against
-// the provider's tokens-per-minute limit, so a full pass is on the order of ten
-// minutes, and both Render's proxy and the browser give up long before. The
-// request died, the work was abandoned part-way, and the pool stayed mostly
-// keyword-scored — which is how an account ends up with 87% of its jobs sitting
-// below the display floor.
-//
-// So: start it, return immediately, and let the client watch. Progress is kept
-// in memory rather than in Postgres because it is worthless after a restart —
-// if the process dies the run is gone, and the honest thing is to show nothing
-// rather than a stalled bar that will never move again.
+// The model pass. It runs in the background because it paces itself against the
+// provider's per-minute limit and takes minutes; held inside a request, the
+// connection dies long before the work does. Progress lives in memory: if the
+// process restarts the run is gone, and showing nothing is the honest answer.
 interface RescoreProgress {
   total: number;
   done: number;
@@ -463,30 +435,72 @@ interface RescoreProgress {
   finishedAt: number | null;
   error: string | null;
   usedLLM: boolean;
+  /** The model stopped answering (quota, bad key) before the run finished. */
+  limited: boolean;
 }
 const rescoring = new Map<string, RescoreProgress>();
+const isRunning = (userId: string) => rescoring.get(userId)?.finishedAt === null;
 
-/** Jobs per slice. Small enough that progress moves visibly, large enough that
- *  the batch scorer can still pack many jobs into one LLM request. */
-const RESCORE_SLICE = 100;
+/** Jobs per slice, so progress and new scores show up as they are produced. */
+const MODEL_SLICE = 24;
 
-async function runRescore(userId: string, profile: Profile): Promise<void> {
-  const p = rescoring.get(userId)!;
+/**
+ * Queue the best jobs for the model and return without waiting for it.
+ * 'unread' upgrades keyword scores; 'all' also re-reads jobs already judged,
+ * for when the profile has changed.
+ */
+async function startModelPass(
+  userId: string,
+  profile: Profile,
+  scope: 'unread' | 'all',
+): Promise<{ hasKey: boolean; queued: number }> {
+  // Scoring runs on THIS user's own key. Without one they keep keyword scores
+  // rather than spending the operator's quota.
+  const { config: llm, hasKey } = await llmConfigForUser(userId, config);
+  if (!hasKey || isRunning(userId)) return { hasKey, queued: 0 };
+
+  const queue = (await db.openJobs(userId))
+    .filter(({ job, reason }) => (scope === 'all' || isKeywordOnly(reason)) && !gateJob(job, profile))
+    .map(({ job }) => ({ job, rank: heuristicScore(job, profile).score }))
+    .sort((a, b) => b.rank - a.rank)
+    .slice(0, config.maxScorePerRun)
+    .map(({ job }) => job);
+  // Checked again: another request may have started a run during the awaits.
+  if (!queue.length || isRunning(userId)) return { hasKey, queued: 0 };
+
+  const progress: RescoreProgress = {
+    total: queue.length, done: 0, written: 0,
+    startedAt: Date.now(), finishedAt: null, error: null, usedLLM: true, limited: false,
+  };
+  rescoring.set(userId, progress);
+  void runModelPass(userId, profile, queue, llm, progress);
+  return { hasKey, queued: queue.length };
+}
+
+async function runModelPass(
+  userId: string, profile: Profile, queue: Job[], llm: typeof config, p: RescoreProgress,
+): Promise<void> {
   try {
-    const { config: llm, hasKey } = await llmConfigForUser(userId, config);
-    p.usedLLM = hasKey;
-    const all = await db.allJobs();
-    p.total = all.length;
-
-    for (let i = 0; i < all.length; i += RESCORE_SLICE) {
-      const slice = all.slice(i, i + RESCORE_SLICE);
-      p.written += await scoreAndStore(userId, slice, profile, llm);
+    for (let i = 0; i < queue.length; i += MODEL_SLICE) {
+      const slice = queue.slice(i, i + MODEL_SLICE);
+      const outcome = await scoreJobsBatched(slice, profile, llm);
+      const scoredAt = new Date().toISOString();
+      // Keep only what the model actually judged. A keyword fallback must never
+      // overwrite an earlier real verdict.
+      const read = [...outcome.results]
+        .filter(([, r]) => !isKeywordOnly(r.reason))
+        .map(([jobId, r]) => ({ jobId, score: r.score, reason: r.reason, cvVariant: r.cvVariant, scoredAt }));
+      p.written += await db.setScores(userId, read);
       p.done += slice.length;
-      console.log(`[rescore] user=${userId.slice(0, 8)} ${p.done}/${p.total}`);
+      console.log(`[model] user=${userId.slice(0, 8)} ${p.done}/${p.total} read=${p.written} requests=${outcome.llmRequests}`);
+      if (outcome.rateLimited) {
+        p.limited = true;
+        break;
+      }
     }
   } catch (e: any) {
-    p.error = e?.message ?? 'Rescore failed';
-    console.error('[rescore] failed:', e);
+    p.error = e?.message ?? 'Scoring failed';
+    console.error('[model] pass failed:', e);
   } finally {
     p.finishedAt = Date.now();
   }
@@ -497,19 +511,30 @@ app.post('/api/rescore', async (req, res) => {
   const profile = await db.getProfile(userId);
   if (!profile) return res.status(400).json({ error: 'Set your profile first.' });
 
-  const existing = rescoring.get(userId);
-  if (existing && existing.finishedAt === null) {
-    return res.status(409).json({ error: 'A rescore is already running.', progress: existing });
+  if (isRunning(userId)) {
+    return res.status(409).json({ error: 'A rescore is already running.', progress: rescoring.get(userId) });
   }
 
-  const progress: RescoreProgress = {
-    total: 0, done: 0, written: 0,
-    startedAt: Date.now(), finishedAt: null, error: null, usedLLM: false,
-  };
-  rescoring.set(userId, progress);
-  // Deliberately not awaited — the point of this endpoint is to return now.
-  void runRescore(userId, profile);
-  res.status(202).json({ started: true, progress });
+  try {
+    // Refresh every keyword score against the current profile now, then have the
+    // model re-read the best matches. Its earlier verdicts stay until replaced.
+    const open = await db.openJobs(userId);
+    const cheap = open.filter(({ job, reason }) => isKeywordOnly(reason) || gateJob(job, profile)).map((o) => o.job);
+    const written = await keywordScore(userId, cheap, profile);
+    const { hasKey, queued } = await startModelPass(userId, profile, 'all');
+
+    if (!queued) {
+      const now = Date.now();
+      rescoring.set(userId, {
+        total: cheap.length, done: cheap.length, written,
+        startedAt: now, finishedAt: now, error: null, usedLLM: hasKey, limited: false,
+      });
+    }
+    res.status(202).json({ started: true, progress: rescoring.get(userId) });
+  } catch (e: any) {
+    console.error('rescore failed:', e);
+    res.status(500).json({ error: 'Failed to re-score jobs', detail: e.message });
+  }
 });
 
 /** Where the current (or most recent) rescore got to. */
