@@ -92,6 +92,8 @@ export interface FetchResult {
   sources: string[]
   scored: number
   total: number
+  /** Jobs the model is now reading in the background. */
+  refining?: number
 }
 
 export interface RescoreProgress {
@@ -103,6 +105,8 @@ export interface RescoreProgress {
   finishedAt: number | null
   error: string | null
   usedLLM: boolean
+  /** The scoring key ran out of quota before the run finished. */
+  limited?: boolean
 }
 
 export interface RescoreStatus {
@@ -332,7 +336,8 @@ export function startRescore(): Promise<{ started: boolean; progress: RescorePro
 }
 
 export function getRescoreStatus(): Promise<RescoreStatus> {
-  return request<RescoreStatus>('/rescore')
+  // Never cached: this is polled, and a 15s-old answer froze the progress bar.
+  return request<RescoreStatus>('/rescore', undefined, 0)
 }
 
 export interface JobPage {

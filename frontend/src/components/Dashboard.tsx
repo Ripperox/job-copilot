@@ -8,6 +8,8 @@ import DashError, { describeError } from './DashError'
 import type { DashErrorInfo } from './DashError'
 import DashRunPanel, { formatElapsed } from './DashRunPanel'
 import DashSkeleton from './DashSkeleton'
+import { matchesLocation, matchesText, postedTime } from '../lib/jobs'
+import type { SortBy } from '../lib/jobs'
 import '../styles/dashboard.css'
 
 // Two dashboards, one component — because the data plumbing is identical and the
@@ -61,45 +63,53 @@ function hostOf(url: string): string | null {
   }
 }
 
-// Locations arrive as free text ("Bengaluru, India", "Remote", "Amsterdam",
-// "NL", "Netherlands"). A filter must be forgiving: "NL" must match "Netherlands"
-// and "Amsterdam, NL", and exact spelling should never matter. We alias the
-// common forms so one chip ("Netherlands") catches every spelling of it.
-const ALIASES: Record<string, string> = {
-  netherlands: 'nl',
-  holland: 'nl',
-  nl: 'nl',
-  'the netherlands': 'nl',
-  'united states': 'us',
-  usa: 'us',
-  'u.s.': 'us',
-  'united kingdom': 'uk',
-  england: 'uk',
-  'u.k.': 'uk',
-  germany: 'de',
-  france: 'fr',
-  india: 'in',
-  bengaluru: 'bengaluru',
-  bangalore: 'bengaluru',
-  remote: 'remote',
-}
+// Active filter chips row (LinkedIn/Indeed pattern)
+function ActiveFilterChips({
+  minScore,
+  statusFilter,
+  locationFilter,
+  counts,
+  onClearScore,
+  onClearStatus,
+  onClearLocation,
+}: {
+  minScore: number
+  statusFilter: StatusFilter
+  locationFilter: string
+  counts: Record<JobStatus, number>
+  onClearScore: () => void
+  onClearStatus: () => void
+  onClearLocation: () => void
+}) {
+  const hasAny = minScore > 0 || statusFilter !== 'all' || locationFilter
+  if (!hasAny) return null
 
-// Does a job's location match the active filter? Empty filter matches everything.
-// Every term in the query must appear (after aliasing), so "Netherlands" and
-// "Amsterdam" both match "Amsterdam, Netherlands" but a bare "a" still matches
-// nothing, avoiding the classic substring-prefix misfire.
-function matchesLocation(location: string, query: string): boolean {
-  const q = query.trim().toLowerCase()
-  if (!q) return true
-  const hay = (location || '').toLowerCase()
-  const norm = (t: string): string[] => {
-    const aliased = ALIASES[t] ?? t
-    return [t, aliased].filter(Boolean)
-  }
-  return q.split(/\s+/).every((term) => {
-    const forms = norm(term)
-    return forms.some((f) => hay.includes(f))
-  })
+  return (
+    <div className="dsh-active-chips" role="status" aria-label="Active filters">
+      {minScore > 0 && (
+        <span className="dsh-chip" onClick={onClearScore}>
+          <span>Score {minScore}+</span>
+          <button type="button" className="dsh-chip-x" aria-label="Remove score filter">×</button>
+        </span>
+      )}
+      {statusFilter !== 'all' && (
+        <span className="dsh-chip" onClick={onClearStatus}>
+          <span className="dsh-chip-dot" style={{ '--dot-color': `var(--st-${statusFilter})` } as React.CSSProperties} aria-hidden="true" />
+          <span>{STATUS_LABELS[statusFilter]}</span>
+          <span className="dsh-chip-count">{counts[statusFilter]}</span>
+          <button type="button" className="dsh-chip-x" aria-label="Remove status filter">×</button>
+        </span>
+      )}
+      {locationFilter && (
+        <span className="dsh-chip" onClick={onClearLocation}>
+          <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M8 1a7 7 0 0 1 7 7c0 5.25-7 13-7 13S1 13.25 1 8a7 7 0 0 1 7-7z" fill="currentColor"/></svg>
+          <span>{locationFilter}</span>
+          <button type="button" className="dsh-chip-x" aria-label="Remove location filter">×</button>
+        </span>
+      )}
+      <button type="button" className="dsh-chip dsh-chip-clear" onClick={() => { onClearScore(); onClearStatus(); onClearLocation(); }}>Clear all</button>
+    </div>
+  )
 }
 
 export default function Dashboard({
@@ -129,6 +139,9 @@ export default function Dashboard({
   const [locationMenuOpen, setLocationMenuOpen] = useState(false)
   const [statusMenuOpen, setStatusMenuOpen] = useState(false)
   const [moreFiltersOpen, setMoreFiltersOpen] = useState(false)
+  const [text, setText] = useState('')
+  const [maxAge, setMaxAge] = useState(0) // days; 0 = any
+  const [sortBy, setSortBy] = useState<SortBy>('score')
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<DashErrorInfo | null>(null)
   const [actionError, setActionError] = useState<{
@@ -154,11 +167,16 @@ export default function Dashboard({
   // Guards against a slow response from the view you just left overwriting the
   // list of the view you are now looking at.
   const reqId = useRef(0)
+  const minScoreRef = useRef(minScore)
+  useEffect(() => {
+    minScoreRef.current = minScore
+  }, [minScore])
 
   const load = useCallback(
-    async (score: number) => {
+    async (score: number, quiet = false) => {
       const id = ++reqId.current
-      setLoading(true)
+      // A quiet reload swaps rows in place while scores arrive, without the skeleton.
+      if (!quiet) setLoading(true)
       setLoadError(null)
       try {
         // getJobs takes one source, so career pages filter server-side and the
@@ -207,6 +225,9 @@ export default function Dashboard({
     setStatusMenuOpen(false)
     setLocationMenuOpen(false)
     setMoreFiltersOpen(false)
+    setText('')
+    setMaxAge(0)
+    setSortBy('score')
     setJobs([])
     setNote(null)
     setActionError(null)
@@ -249,11 +270,10 @@ export default function Dashboard({
       const target = e.target as HTMLElement
       if (statusMenuOpen && !target.closest('.dsh-dropdown')) setStatusMenuOpen(false)
       if (locationMenuOpen && !target.closest('.dsh-dropdown')) setLocationMenuOpen(false)
-      if (moreFiltersOpen && !target.closest('.dsh-filter-group')) setMoreFiltersOpen(false)
     }
     document.addEventListener('mousedown', onClick)
     return () => document.removeEventListener('mousedown', onClick)
-  }, [statusMenuOpen, locationMenuOpen, moreFiltersOpen])
+  }, [statusMenuOpen, locationMenuOpen])
 
   // Local updates keep the counts honest without a refetch.
   const handleUpdated = useCallback((updated: ScoredJob) => {
@@ -269,6 +289,45 @@ export default function Dashboard({
     setMatchTotal((n) => Math.max(0, n - 1))
   }, [])
 
+  // Follow the model working through the queue on the server. New scores are
+  // pulled in as they land, so the list improves while you read it.
+  async function followRun(): Promise<RescoreProgress | null> {
+    let written = 0
+    let misses = 0
+    for (;;) {
+      try {
+        const s = await getRescoreStatus()
+        misses = 0
+        setRescore(s.progress)
+        if (!s.running) return s.progress
+        if (s.progress && s.progress.written > written) {
+          written = s.progress.written
+          void load(minScoreRef.current, true)
+        }
+      } catch (e) {
+        // One dropped poll is not a failed run.
+        if (e instanceof UnauthorizedError || ++misses >= 5) throw e
+      }
+      await new Promise((r) => window.setTimeout(r, 3000))
+    }
+  }
+
+  function reportRun(final: RescoreProgress | null, startedAt: number) {
+    if (final?.error) throw new Error(final.error)
+    const secs = Math.round((Date.now() - startedAt) / 1000)
+    const n = final?.written ?? 0
+    const jobsRead = `${n} ${n === 1 ? 'job' : 'jobs'}`
+    setNote({
+      title: final?.limited ? 'Scoring paused' : 'Scoring finished',
+      line: final?.limited
+        ? `Read ${jobsRead} before your scoring key hit its limit. The rest keep a keyword score and are picked up on the next fetch.`
+        : final?.usedLLM
+          ? `Read and scored ${jobsRead} against your current profile.`
+          : `Scored ${jobsRead} by keyword. Add a scoring key on the Profile tab to get scores with reasons.`,
+      meta: formatElapsed(secs),
+    })
+  }
+
   async function handleFetch() {
     setPhase('fetching')
     setActionError(null)
@@ -283,11 +342,16 @@ export default function Dashboard({
         title: 'Fetch finished',
         line:
           result.scored > 0
-            ? `Scored ${result.scored} new ${result.scored === 1 ? 'posting' : 'postings'} from ${from}.`
+            ? `Added ${result.scored} new ${result.scored === 1 ? 'posting' : 'postings'} from ${from}.${result.refining ? ` The model is now reading the best ${result.refining}.` : ''}`
             : `Nothing new from ${from} this time — everything on offer was already in your pool.`,
         meta: `${result.total} in the pool · ${formatElapsed(secs)}`,
       })
       await load(minScore)
+      if (result.refining) {
+        setPhase('rescoring')
+        reportRun(await followRun(), startedAt)
+        await load(minScore, true)
+      }
     } catch (err: unknown) {
       if (err instanceof UnauthorizedError) {
         onUnauthorized?.()
@@ -318,36 +382,7 @@ export default function Dashboard({
       const begun = await startRescore()
       setRescore(begun.progress)
 
-      // Poll until the server says it is done. Two seconds is often enough that
-      // the bar visibly moves, and cheap enough to leave running for ten minutes.
-      const final = await new Promise<RescoreProgress | null>((resolve, reject) => {
-        const timer = window.setInterval(() => {
-          getRescoreStatus()
-            .then((s) => {
-              if (s.progress) setRescore(s.progress)
-              if (!s.running) {
-                window.clearInterval(timer)
-                resolve(s.progress)
-              }
-            })
-            .catch((e) => {
-              window.clearInterval(timer)
-              reject(e)
-            })
-        }, 2000)
-      })
-
-      if (final?.error) throw new Error(final.error)
-
-      const secs = Math.round((Date.now() - startedAt) / 1000)
-      const n = final?.written ?? 0
-      setNote({
-        title: 'Re-scoring finished',
-        line: final?.usedLLM
-          ? `Read and scored ${n} ${n === 1 ? 'job' : 'jobs'} against your current profile.`
-          : `Scored ${n} ${n === 1 ? 'job' : 'jobs'} by keyword. Add a scoring key on the Profile tab to get scores with reasons.`,
-        meta: formatElapsed(secs),
-      })
+      reportRun(await followRun(), startedAt)
       await load(minScore)
     } catch (err: unknown) {
       if (err instanceof UnauthorizedError) {
@@ -366,6 +401,29 @@ export default function Dashboard({
     }
   }
 
+  // The server also starts scoring by itself: after a résumé or key is saved, and
+  // on its own schedule. Pick that up on arrival instead of looking idle.
+  useEffect(() => {
+    let active = true
+    getRescoreStatus()
+      .then(async (s) => {
+        if (!active || !s.running) return
+        setPhase('rescoring')
+        try {
+          await followRun()
+          if (active) await load(minScoreRef.current, true)
+        } finally {
+          setPhase('idle')
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+    // Once per arrival on a dashboard; later runs are followed by their handlers.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   const counts = useMemo(() => {
     const base: Record<JobStatus, number> = {
       new: 0,
@@ -383,9 +441,11 @@ export default function Dashboard({
       jobs.filter(
         (j) =>
           (statusFilter === 'all' || j.status === statusFilter) &&
-          matchesLocation(j.location, locationFilter),
-      ),
-    [jobs, statusFilter, locationFilter],
+          matchesLocation(j.location, locationFilter) &&
+          matchesText(j, text) &&
+          (maxAge === 0 || (daysSince(j.postedAt ?? j.createdAt) ?? Infinity) <= maxAge),
+      ).sort((a, b) => (sortBy === 'newest' ? postedTime(b) - postedTime(a) : 0)),
+    [jobs, statusFilter, locationFilter, text, maxAge, sortBy],
   )
 
   // Quick location chips derived from what is actually on this dashboard, so a
@@ -433,6 +493,8 @@ export default function Dashboard({
   const statusChoices = career
     ? JOB_STATUSES.filter((s) => counts[s] > 0 || s === statusFilter)
     : JOB_STATUSES
+
+  const moreActive = (text.trim() ? 1 : 0) + (maxAge ? 1 : 0) + (sortBy === 'newest' ? 1 : 0)
 
   const filters = (
     <div className="dsh-filter-bar" role="search" aria-label="Job filters">
@@ -563,9 +625,39 @@ export default function Dashboard({
           aria-controls={`${uid}-more-filters`}
         >
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 5h10M3 8h10M3 11h10" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>
-          More Filters
+          More Filters{moreActive > 0 ? ` (${moreActive})` : ''}
         </button>
       </div>
+      {moreFiltersOpen && (
+        <div id={`${uid}-more-filters`} className="dsh-more-panel">
+          <label className="dsh-more-field dsh-more-search">
+            <span>Search</span>
+            <input
+              type="search"
+              value={text}
+              placeholder="Title, company or skill"
+              onChange={(e) => setText(e.target.value)}
+            />
+          </label>
+          <label className="dsh-more-field">
+            <span>Posted</span>
+            <select value={maxAge} onChange={(e) => setMaxAge(Number(e.target.value))}>
+              <option value={0}>Any time</option>
+              <option value={3}>Last 3 days</option>
+              <option value={7}>Last 7 days</option>
+              <option value={14}>Last 14 days</option>
+              <option value={30}>Last 30 days</option>
+            </select>
+          </label>
+          <label className="dsh-more-field">
+            <span>Sort by</span>
+            <select value={sortBy} onChange={(e) => setSortBy(e.target.value as SortBy)}>
+              <option value="score">Best match</option>
+              <option value="newest">Newest</option>
+            </select>
+          </label>
+        </div>
+      )}
     </div>
   )
 
@@ -722,6 +814,16 @@ export default function Dashboard({
         </div>
       </div>
     )
+  } else if (visibleJobs.length === 0 && (text.trim() || maxAge > 0)) {
+    listRegion = (
+      <div className="dsh-empty">
+        <h3 className="dsh-empty-t">Nothing matches these filters</h3>
+        <p className="dsh-empty-b">None of {jobs.length} roles match your search and posting date.</p>
+        <div className="dsh-empty-acts">
+          <button className="dsh-btn dsh-btn-go" onClick={() => { setText(''); setMaxAge(0) }}>Clear search and date</button>
+        </div>
+      </div>
+    )
   } else if (visibleJobs.length === 0) {
     listRegion = emptyStatus()
   } else {
@@ -856,55 +958,6 @@ export default function Dashboard({
         )}
       </p>
     ) : null
-
-  // Active filter chips row (LinkedIn/Indeed pattern)
-  function ActiveFilterChips({
-    minScore,
-    statusFilter,
-    locationFilter,
-    counts,
-    onClearScore,
-    onClearStatus,
-    onClearLocation,
-  }: {
-    minScore: number
-    statusFilter: StatusFilter
-    locationFilter: string
-    counts: Record<JobStatus, number>
-    onClearScore: () => void
-    onClearStatus: () => void
-    onClearLocation: () => void
-  }) {
-    const hasAny = minScore > 0 || statusFilter !== 'all' || locationFilter
-    if (!hasAny) return null
-
-    return (
-      <div className="dsh-active-chips" role="status" aria-label="Active filters">
-        {minScore > 0 && (
-          <span className="dsh-chip" onClick={onClearScore}>
-            <span>Score {minScore}+</span>
-            <button type="button" className="dsh-chip-x" aria-label="Remove score filter">×</button>
-          </span>
-        )}
-        {statusFilter !== 'all' && (
-          <span className="dsh-chip" onClick={onClearStatus}>
-            <span className="dsh-chip-dot" style={{ '--dot-color': `var(--st-${statusFilter})` } as React.CSSProperties} aria-hidden="true" />
-            <span>{STATUS_LABELS[statusFilter]}</span>
-            <span className="dsh-chip-count">{counts[statusFilter]}</span>
-            <button type="button" className="dsh-chip-x" aria-label="Remove status filter">×</button>
-          </span>
-        )}
-        {locationFilter && (
-          <span className="dsh-chip" onClick={onClearLocation}>
-            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M8 1a7 7 0 0 1 7 7c0 5.25-7 13-7 13S1 13.25 1 8a7 7 0 0 1 7-7z" fill="currentColor"/></svg>
-            <span>{locationFilter}</span>
-            <button type="button" className="dsh-chip-x" aria-label="Remove location filter">×</button>
-          </span>
-        )}
-        <button type="button" className="dsh-chip dsh-chip-clear" onClick={() => { onClearScore(); onClearStatus(); onClearLocation(); }}>Clear all</button>
-      </div>
-    )
-  }
 
   const controls = (
     <section className="dsh-console" aria-label="Filters">

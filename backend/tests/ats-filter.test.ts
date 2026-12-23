@@ -33,6 +33,20 @@ describe('openToIndia', () => {
     }
   });
 
+  it('REJECTS remote tied to a city or state, not just a country', () => {
+    // Regression: these were the top "matches" for a candidate in Bangalore.
+    for (const l of [
+      'Remote, San Francisco HQ', 'Remote, New York, NY (HQ)', 'Remote - TX', 'Remote - Estonia',
+      'Remote - CA; Remote - Chicago', 'SF, NYC, Seattle, Remote', 'Remote, AMER',
+    ]) expect(openToIndia(l), l).toBe(false);
+  });
+
+  it('accepts Asia-wide and plainly unrestricted remote', () => {
+    for (const l of ['Remote, APAC', 'Asia Only', 'Fully Remote', 'Remote (Work from home)', 'Anywhere in the World']) {
+      expect(openToIndia(l), l).toBe(true);
+    }
+  });
+
   it('rejects plain foreign offices and empty locations', () => {
     for (const l of ['San Francisco, CA', 'New York', 'Berlin', 'Tokyo', '', '   ']) {
       expect(openToIndia(l), l).toBe(false);

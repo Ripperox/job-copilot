@@ -14,6 +14,7 @@ import { fetchWorkdayJobs } from './workday';
 import { fetchOracleJobs } from './oracle';
 import { fetchSmartRecruitersJobs } from './smartrecruiters';
 import { fetchMyNextHireJobs } from './mynexthire';
+import { openToIndia } from './ats-filter';
 import * as health from '../health';
 import * as usage from '../usage';
 
@@ -31,6 +32,33 @@ import * as usage from '../usage';
 // allSettled, not all: one provider being rate-limited or down must never fail
 // the others. Each task already catches internally; this is the belt to that
 // bracer, and it keeps the partial results either way.
+// Paid-tier search APIs, about 200 requests a month free. A fetch runs on every
+// boot and every hour, which spent a month's allowance in days (and JSearch bills
+// for overage), so these are read at most twice a day.
+const METERED = new Set(['jsearch', 'activejobs', 'linkedin']);
+const METERED_INTERVAL_MS = Number(process.env.METERED_INTERVAL_HOURS ?? 12) * 3_600_000;
+
+// Aggregators keep dead listings around; a role this old is rarely still open.
+const AGGREGATORS = new Set(['adzuna', 'jsearch', 'jooble', 'activejobs', 'linkedin', 'remoteok', 'remotive', 'weworkremotely']);
+const MAX_AGE_DAYS = 45;
+
+export function isFresh(job: Job, now = Date.now()): boolean {
+  if (!AGGREGATORS.has(job.source) || !job.postedAt) return true;
+  const posted = Date.parse(job.postedAt);
+  return Number.isNaN(posted) || now - posted <= MAX_AGE_DAYS * 86_400_000;
+}
+
+// One source that never answers must not hold the whole fetch open. Career pages
+// are paced on purpose, so they get longer.
+function withDeadline<T>(label: string, work: Promise<T>): Promise<T> {
+  const ms = label === 'scraped' ? 180_000 : 60_000;
+  let timer: NodeJS.Timeout;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer within ${ms / 1000}s`)), ms);
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
 export async function gatherJobs(profile: Profile, config: Config): Promise<{ jobs: Job[]; sources: string[] }> {
   type Task = { label: string; run: () => Promise<Job[]> };
   const tasks: Task[] = [];
@@ -78,7 +106,12 @@ export async function gatherJobs(profile: Profile, config: Config): Promise<{ jo
   tasks.push({
     label: 'boards',
     run: async () => {
-      const results = await fetchBoardJobs();
+      // Remote boards are full of "USA Only" roles. Keep what is open to India, or
+      // to somewhere this user said they would work.
+      const places = profile.locations.map((l) => l.trim().toLowerCase()).filter((l) => l && l !== 'remote');
+      const reachable = (j: Job) =>
+        openToIndia(j.location) || places.some((p) => j.location.toLowerCase().includes(p));
+      const results = (await fetchBoardJobs()).map((r) => ({ ...r, jobs: r.jobs.filter(reachable) }));
       for (const r of results) {
         void health.recordOk(r.source, 'job', r.jobs.length);
       }
@@ -96,8 +129,11 @@ export async function gatherJobs(profile: Profile, config: Config): Promise<{ jo
     run: async () => {
       const results = await fetchWorkdayJobs();
       for (const r of results) {
-        void health.recordOk(`workday:${r.company.toLowerCase()}`, 'job', r.jobs.length);
+        const name = `workday:${r.company.toLowerCase()}`;
+        if (r.error) void health.recordFailure(name, 'job', r.error);
+        else void health.recordOk(name, 'job', r.jobs.length);
       }
+      if (results.every((r) => r.error)) throw new Error(`every tenant failed: ${results[0]?.error}`);
       return results.flatMap((r) => r.jobs);
     },
   });
@@ -140,23 +176,33 @@ export async function gatherJobs(profile: Profile, config: Config): Promise<{ jo
     tasks.push({ label: 'scraped', run: () => fetchScrapedJobs(profile, config) });
   }
 
+  const lastRead = new Map(
+    (await health.all().catch(() => [])).map((h) => [h.name, Date.parse(h.checkedAt)]),
+  );
+  const due = tasks.filter(
+    (t) => !METERED.has(t.label) || Date.now() - (lastRead.get(t.label) ?? 0) >= METERED_INTERVAL_MS,
+  );
+
   const started = Date.now();
   // One call per source per run — counted whether it succeeds or not, because a
   // request that comes back 429 has still been spent against the plan.
-  tasks.forEach((t) => void usage.bump(t.label));
-  const settled = await Promise.allSettled(tasks.map((t) => t.run()));
+  // JSearch and Adzuna make one request per role.
+  const perRole = Math.min(3, Math.max(1, profile.roles.length));
+  due.forEach((t) => void usage.bump(t.label, t.label === 'jsearch' || t.label === 'adzuna' ? perRole : 1));
+  const settled = await Promise.allSettled(due.map((t) => withDeadline(t.label, t.run())));
 
   const jobs: Job[] = [];
   const sources: string[] = [];
   let gotReal = false;
 
   settled.forEach((outcome, i) => {
-    const { label } = tasks[i];
+    const { label } = due[i];
     if (outcome.status === 'fulfilled') {
-      jobs.push(...outcome.value);
-      sources.push(`${label}(${outcome.value.length})`);
+      const fresh = outcome.value.filter((j) => isFresh(j));
+      jobs.push(...fresh);
+      sources.push(`${label}(${fresh.length})`);
       gotReal = true;
-      void health.recordOk(label, 'job', outcome.value.length);
+      void health.recordOk(label, 'job', fresh.length);
     } else {
       const msg = String(outcome.reason?.message ?? outcome.reason).slice(0, 200);
       console.error(`${label} source failed:`, msg);
@@ -164,9 +210,11 @@ export async function gatherJobs(profile: Profile, config: Config): Promise<{ jo
       void health.recordFailure(label, 'job', msg);
     }
   });
-  console.log(`[sources] ${tasks.length} sources in parallel, ${jobs.length} jobs, ${Date.now() - started}ms`);
+  console.log(`[sources] ${due.length} sources in parallel, ${jobs.length} jobs, ${Date.now() - started}ms`);
 
-  if (!gotReal || jobs.length === 0) {
+  // Sample jobs are for trying the app locally. In production an outage must not
+  // plant invented postings in a real person's list.
+  if (!config.isProduction && (!gotReal || jobs.length === 0)) {
     const m = fetchMockJobs();
     jobs.push(...m);
     sources.push(`mock(${m.length})`);

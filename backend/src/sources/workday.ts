@@ -97,7 +97,13 @@ const PAGE = 20;
 // banks came in: Citi and Cisco carry over a thousand postings each and their
 // India roles are not in the first 200, so a low cap silently returned nothing
 // for exactly the largest employers.
-const MAX_POSTINGS = 600;
+//
+// That cap meant 30 requests per tenant, all 16 tenants at once, and Workday now
+// answers 429 to nearly all of it. Searching for India server-side finds the same
+// roles in a handful of pages.
+const MAX_POSTINGS = 200;
+const SEARCH = 'India';
+const TENANT_CONCURRENCY = 3;
 // Ceiling on detail requests per tenant per run. One request per job, so an
 // unbounded pass over a large tenant is thousands of hits on someone else's
 // server for a list that barely changes between runs. Postings come back newest
@@ -178,10 +184,12 @@ async function fetchTenant(t: Tenant): Promise<Job[]> {
       const page = await json(endpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ appliedFacets: {}, limit: PAGE, offset, searchText: '' }),
+        body: JSON.stringify({ appliedFacets: {}, limit: PAGE, offset, searchText: SEARCH }),
       });
       batch = page?.jobPostings ?? [];
-    } catch {
+    } catch (e) {
+      // Nothing at all is a failure to report, not an employer with no jobs.
+      if (!postings.length) throw e;
       // Keep what has already been collected instead of losing the tenant.
       //
       // Citi is why this exists. Its board is 2,000 postings, which is 30 pages
@@ -207,7 +215,9 @@ async function fetchTenant(t: Tenant): Promise<Job[]> {
   // locationsText in the list response is enough to filter on, so use it here
   // rather than paying for descriptions that get thrown away.
   const wanted = filterEngineering(postings.filter((p) => p?.title && p?.externalPath))
-    .filter((p) => openToIndia(String(p.locationsText ?? '')))
+    // "2 Locations" hides the places, but the search already matched India; the
+    // detail pass below settles it.
+    .filter((p) => MULTI.test(String(p.locationsText ?? '')) || openToIndia(String(p.locationsText ?? '')))
     .slice(0, DETAIL_BUDGET);
 
   const details = await pooled(
@@ -224,14 +234,19 @@ async function fetchTenant(t: Tenant): Promise<Job[]> {
     DETAIL_CONCURRENCY,
   );
 
-  return wanted.map((p, i): Job => {
+  return wanted.map((p, i): Job | null => {
     const d = details[i];
+    const multi = MULTI.test(String(p.locationsText ?? ''));
+    const location = multi
+      ? [d?.location, ...(d?.additionalLocations ?? [])].filter(Boolean).join('; ')
+      : String(p.locationsText || d?.location || '');
+    if (multi && !openToIndia(location)) return null;
     return {
       id: `workday:${t.tenant}:${p.bulletFields?.[0] ?? p.externalPath}`,
       source: 'workday',
       title: String(p.title),
       company: t.company,
-      location: String(p.locationsText || d?.location || ''),
+      location,
       description: d?.jobDescription ? stripHtml(d.jobDescription) : '',
       url: `${base(t)}/${t.site}${p.externalPath}`,
       salary: null,
@@ -240,23 +255,29 @@ async function fetchTenant(t: Tenant): Promise<Job[]> {
         : parsePostedOn(p.postedOn),
       createdAt: now,
     };
-  });
+  }).filter((j): j is Job => j !== null);
 }
 
-export interface WorkdayResult { company: string; jobs: Job[]; }
+const MULTI = /^\d+ locations$/i;
+
+export interface WorkdayResult { company: string; jobs: Job[]; error?: string; }
 
 /**
- * Fetch every configured Workday tenant concurrently.
+ * Fetch every configured Workday tenant, a few at a time.
  *
  * Per-tenant results rather than one flat list, matching boards.ts: a tenant
  * that starts returning nothing (renamed site, moved pod) should show as zero in
  * the health panel instead of vanishing into a total.
  */
 export async function fetchWorkdayJobs(): Promise<WorkdayResult[]> {
-  const settled = await Promise.allSettled(WORKDAY_TENANTS.map(fetchTenant));
-  return settled.map((s, i) => ({
-    company: WORKDAY_TENANTS[i].company,
-    // Already location-filtered inside fetchTenant, before the detail budget.
-    jobs: s.status === 'fulfilled' ? s.value : [],
-  }));
+  return pooled(
+    WORKDAY_TENANTS.map((t) => async (): Promise<WorkdayResult> => {
+      try {
+        return { company: t.company, jobs: await fetchTenant(t) };
+      } catch (e) {
+        return { company: t.company, jobs: [], error: String((e as Error)?.message ?? e) };
+      }
+    }),
+    TENANT_CONCURRENCY,
+  );
 }

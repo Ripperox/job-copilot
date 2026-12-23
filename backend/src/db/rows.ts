@@ -38,9 +38,9 @@ export function toProfile(r: ProfileRow): Profile {
     locations: r.locations,
     salaryFloor: {
       // Prefer the currency-aware amount; fall back to the legacy LPA value for
-      // profiles saved before the migration. Currency defaults to INR, so that
-      // fallback still reads as the lakhs the column really held.
-      amount: r.salary_floor_amount != null ? r.salary_floor_amount : (r.salary_floor_lpa ?? null),
+      // profiles saved before the migration. That column
+      // holds lakhs, while `amount` is plain rupees.
+      amount: r.salary_floor_amount != null ? r.salary_floor_amount : (r.salary_floor_lpa != null ? r.salary_floor_lpa * 100_000 : null),
       currency: r.salary_currency || 'INR',
       period: (r.salary_period as Profile['salaryFloor']['period']) || 'year',
     },

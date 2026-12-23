@@ -35,6 +35,23 @@ function toScoredJob(r: ScoredJobRow): ScoredJob {
   };
 }
 
+// Is this posting still open, as far as we can tell?
+//
+// Measured against the newest fetch rather than the clock: the host sleeps when
+// nobody is using it, and coming back after a month must not show an empty list
+// just because no fetch has run yet.
+//
+// Company boards return every open role each time, so a role missing for a week
+// is closed. Aggregators and searches return only their newest page, so absence
+// says less and they get longer.
+const ACTIVE = `(
+  j.last_seen_at >= (SELECT max(last_seen_at) FROM jobs) - INTERVAL '30 days'
+  AND (
+    j.source NOT IN ('greenhouse', 'lever', 'ashby')
+    OR j.last_seen_at >= (SELECT max(b.last_seen_at) FROM jobs b WHERE b.source = j.source) - INTERVAL '7 days'
+  )
+)`;
+
 // One round-trip for the dashboard instead of a score+meta lookup per job.
 const SCORED_JOB_SELECT = `
   SELECT j.*, s.score, s.reason, s.cv_variant, m.status, m.notes, m.dismissed
@@ -145,7 +162,7 @@ export const db = {
        ON CONFLICT (id) DO UPDATE SET
          source = EXCLUDED.source, title = EXCLUDED.title, company = EXCLUDED.company,
          location = EXCLUDED.location, description = EXCLUDED.description, url = EXCLUDED.url,
-         salary = EXCLUDED.salary, posted_at = EXCLUDED.posted_at
+         salary = EXCLUDED.salary, posted_at = EXCLUDED.posted_at, last_seen_at = now()
        RETURNING (xmax = 0) AS inserted`,
       [job.id, job.source, job.title, job.company, job.location, job.description,
        job.url, job.salary, job.postedAt, job.createdAt],
@@ -164,8 +181,11 @@ export const db = {
    *
    * Returns how many rows were newly inserted (xmax = 0), same as before.
    */
-  async upsertJobs(jobs: Job[]): Promise<number> {
-    if (!jobs.length) return 0;
+  async upsertJobs(found: Job[]): Promise<number> {
+    if (!found.length) return 0;
+    // Postgres rejects a statement that upserts one id twice, so a single posting
+    // listed twice by a board used to fail the whole fetch and save nothing.
+    const jobs = [...new Map(found.map((j) => [j.id, j])).values()];
     const COLS = 10;
     const CHUNK = 500; // 5,000 params — comfortably under the 65,535 ceiling
     let inserted = 0;
@@ -185,7 +205,7 @@ export const db = {
          ON CONFLICT (id) DO UPDATE SET
            source = EXCLUDED.source, title = EXCLUDED.title, company = EXCLUDED.company,
            location = EXCLUDED.location, description = EXCLUDED.description, url = EXCLUDED.url,
-           salary = EXCLUDED.salary, posted_at = EXCLUDED.posted_at
+           salary = EXCLUDED.salary, posted_at = EXCLUDED.posted_at, last_seen_at = now()
          RETURNING (xmax = 0) AS inserted`,
         values,
       );
@@ -196,14 +216,14 @@ export const db = {
 
   /** Count only. Loading every row to call .length cost 4s at 1,724 jobs. */
   async countJobs(): Promise<number> {
-    const { rows } = await query<{ n: string }>('SELECT count(*)::int AS n FROM jobs');
+    const { rows } = await query<{ n: string }>(`SELECT count(*)::int AS n FROM jobs j WHERE ${ACTIVE}`);
     return Number(rows[0].n);
   },
 
   /** Per-source counts in SQL. Counting in JS over allJobs() cost 4s; this is ~200ms. */
   async countBySource(): Promise<{ name: string; count: number }[]> {
     const { rows } = await query<{ source: string; n: string }>(
-      'SELECT source, count(*)::int AS n FROM jobs GROUP BY source ORDER BY n DESC',
+      `SELECT source, count(*)::int AS n FROM jobs j WHERE ${ACTIVE} GROUP BY source ORDER BY n DESC`,
     );
     return rows.map((r) => ({ name: r.source, count: Number(r.n) }));
   },
@@ -279,6 +299,24 @@ export const db = {
     );
   },
 
+  /** Many scores in one statement: a round trip each made a big import take minutes. */
+  async setScores(userId: string, scores: Score[]): Promise<number> {
+    const CHUNK = 1000;
+    for (let i = 0; i < scores.length; i += CHUNK) {
+      const c = scores.slice(i, i + CHUNK);
+      await query(
+        `INSERT INTO scores (user_id, job_id, score, reason, cv_variant, scored_at)
+         SELECT $1::uuid, * FROM unnest($2::text[], $3::int[], $4::text[], $5::text[], $6::text[])
+         ON CONFLICT (user_id, job_id) DO UPDATE SET
+           score = EXCLUDED.score, reason = EXCLUDED.reason,
+           cv_variant = EXCLUDED.cv_variant, scored_at = EXCLUDED.scored_at`,
+        [userId, c.map((s) => s.jobId), c.map((s) => s.score), c.map((s) => s.reason),
+         c.map((s) => s.cvVariant), c.map((s) => s.scoredAt)],
+      );
+    }
+    return scores.length;
+  },
+
   async countScores(userId: string): Promise<number> {
     const { rows } = await query<{ n: string }>(
       'SELECT count(*)::int AS n FROM scores WHERE user_id = $1',
@@ -291,10 +329,24 @@ export const db = {
     const { rows } = await query<JobRow>(
       `SELECT j.* FROM jobs j
        LEFT JOIN scores s ON s.job_id = j.id AND s.user_id = $1
-       WHERE s.job_id IS NULL`,
+       WHERE s.job_id IS NULL AND ${ACTIVE}
+       ORDER BY j.created_at DESC`,
       [userId],
     );
     return rows.map(toJob);
+  },
+
+  /** Open jobs this user has not dismissed, with the reason behind each score. */
+  async openJobs(userId: string): Promise<{ job: Job; reason: string | null }[]> {
+    const { rows } = await query<JobRow & { reason: string | null }>(
+      `SELECT j.*, s.reason FROM jobs j
+       LEFT JOIN scores   s ON s.job_id = j.id AND s.user_id = $1
+       LEFT JOIN job_meta m ON m.job_id = j.id AND m.user_id = $1
+       WHERE ${ACTIVE} AND COALESCE(m.dismissed, FALSE) = FALSE
+       ORDER BY j.created_at DESC`,
+      [userId],
+    );
+    return rows.map((r) => ({ job: toJob(r), reason: r.reason }));
   },
 
   // ---- pipeline metadata (per user) ----
@@ -558,18 +610,20 @@ export const db = {
     userId: string,
     opts: { minScore: number; source: string; includeDismissed: boolean; limit: number; offset: number },
   ): Promise<{ jobs: ScoredJob[]; total: number }> {
-    const where: string[] = [];
+    // Closed postings drop out, but never one the user is already working on.
+    const where: string[] = [`(${ACTIVE} OR COALESCE(m.status, 'new') <> 'new')`];
     const params: unknown[] = [userId];
     if (opts.minScore > 0) {
       params.push(opts.minScore);
-      where.push(`COALESCE(s.score, 0) >= $${params.length}`);
+      // A job being worked on stays listed even if a re-score drops it below the floor.
+      where.push(`(COALESCE(s.score, 0) >= $${params.length} OR COALESCE(m.status, 'new') <> 'new')`);
     }
     if (opts.source) {
       params.push(opts.source);
       where.push(`j.source = $${params.length}`);
     }
     if (!opts.includeDismissed) where.push('COALESCE(m.dismissed, FALSE) = FALSE');
-    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const clause = `WHERE ${where.join(' AND ')}`;
 
     const joins = `FROM jobs j
       LEFT JOIN scores   s ON s.job_id = j.id AND s.user_id = $1
@@ -589,7 +643,7 @@ export const db = {
               m.status, m.notes, m.dismissed,
               count(*) OVER ()::int AS total
        ${joins}
-       ORDER BY s.score DESC NULLS LAST, j.id
+       ORDER BY s.score DESC NULLS LAST, COALESCE(j.posted_at, j.created_at) DESC, j.id
        LIMIT $${paged.length - 1} OFFSET $${paged.length}`,
       paged,
     );

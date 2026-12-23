@@ -36,7 +36,84 @@ export function retryAfterMs(resp: Response): number | undefined {
 }
 
 /** A pause we are willing to sit through mid-run rather than switch provider. */
-export const MAX_WAIT_MS = 45_000;
+export const MAX_WAIT_MS = 75_000;
+
+// No provider call may hang forever. gemini-flash-latest was observed accepting
+// a request and never answering (2026-12-23), which left the user's fetch lock
+// held until the process restarted.
+const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS) || 60_000;
+
+async function post(name: string, url: string, headers: Record<string, string>, body: unknown): Promise<Response> {
+  let resp: Response;
+  try {
+    resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
+    });
+  } catch (e) {
+    if ((e as Error).name === 'TimeoutError') {
+      throw new LLMError(`${name} did not answer within ${LLM_TIMEOUT_MS / 1000}s`, 504);
+    }
+    throw e;
+  }
+  if (!resp.ok) throw new LLMError(`${name} ${resp.status}: ${await resp.text()}`, resp.status, retryAfterMs(resp));
+  return resp;
+}
+
+// Models get retired. Groq removed llama-3.3-70b-versatile, every scoring call
+// began answering 404, and the app quietly fell back to keyword matching. So the
+// configured model is only the FIRST choice: when it is gone, hung or
+// rate-limited (Groq's limits are per model), the next one is tried.
+const FALLBACK_MODELS: Record<string, string[]> = {
+  groq: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
+  gemini: ['gemini-flash-latest', 'gemini-flash-lite-latest'],
+  cerebras: ['gpt-oss-120b'],
+  anthropic: ['claude-haiku-5-5'],
+};
+
+/** Models found missing or hung, skipped until the given time. */
+const benched = new Map<string, number>();
+const BENCH_MS = 60 * 60_000;
+
+export function isMissingModel(e: unknown): boolean {
+  return e instanceof LLMError && (e.status === 404 || e.status === 400) && MODEL_MESSAGE.test(e.message);
+}
+
+export async function withModels(
+  provider: string,
+  preferred: string,
+  call: (model: string) => Promise<string>,
+): Promise<string> {
+  const all = [...new Set([preferred, ...(FALLBACK_MODELS[provider] ?? [])])];
+  const usable = all.filter((m) => (benched.get(`${provider}:${m}`) ?? 0) < Date.now());
+  const models = usable.length ? usable : all;
+  let limited: LLMError | undefined;
+  let last: unknown;
+
+  for (const model of models) {
+    // Counted per attempt, and BEFORE the call: a request that comes back 429
+    // has still been spent as far as most providers' counters go.
+    void usage.bump(provider);
+    try {
+      return await call(model);
+    } catch (e) {
+      last = e;
+      if (isRateLimit(e)) {
+        // Keep the shortest wait: that is when this provider is next usable.
+        const err = e as LLMError;
+        if (!limited || (err.retryAfterMs ?? Infinity) < (limited.retryAfterMs ?? Infinity)) limited = err;
+      } else if (isMissingModel(e) || (e instanceof LLMError && (e.status === 503 || e.status === 504))) {
+        benched.set(`${provider}:${model}`, Date.now() + BENCH_MS);
+        console.error(`[llm] ${provider} model ${model} unavailable: ${(e as Error).message.slice(0, 120)}`);
+      } else {
+        throw e; // bad key, bad request: another model cannot help
+      }
+    }
+  }
+  throw limited ?? last;
+}
 
 export function isRateLimit(e: unknown): boolean {
   return e instanceof LLMError && e.status === 429;
@@ -57,13 +134,13 @@ const AUTH_MESSAGE =
 // answers a bad model name with 404 "Model does not exist or you do not have
 // access to it" (observed 2026-08-05), and 404 is not otherwise terminal — so
 // the caller kept retrying page by page, ten doomed requests for four pages.
-const MODEL_MESSAGE = /model does not exist|model_not_found|no such model|unknown model|does not exist or you do not have access/i;
+const MODEL_MESSAGE = /model does not exist|model_not_found|no such model|unknown model|does not exist or you do not have access|decommissioned/i;
 
 export function isTerminalForRun(e: unknown): boolean {
   if (!(e instanceof LLMError)) return false;
   if (e.status === 401 || e.status === 402 || e.status === 403 || e.status === 429) return true;
   if (e.status === 400 && AUTH_MESSAGE.test(e.message)) return true;
-  return e.status === 404 && MODEL_MESSAGE.test(e.message);
+  return e.status === 504 || isMissingModel(e);
 }
 
 // Why a provider was retired, for the run log.
@@ -71,6 +148,8 @@ export function terminalReason(e: unknown): string {
   if (!(e instanceof LLMError)) return 'failed';
   if (e.status === 429) return 'rate limited';
   if (e.status === 402) return 'payment required';
+  if (e.status === 504) return 'timed out';
+  if (isMissingModel(e)) return 'model retired';
   return 'key rejected';
 }
 
@@ -144,159 +223,106 @@ export async function llmComplete(prompt: string, config: Config, maxTokens = 50
   const provider = llmProvider(config);
   if (provider === 'heuristic') throw new Error('No LLM configured');
 
-  // Counted here because this is the one place every model request passes
-  // through, and counted BEFORE the call: a request that comes back 429 or 500
-  // has still been spent as far as most providers' daily counters go.
-  void usage.bump(provider);
-
   switch (provider) {
     case 'nemotron':
+      void usage.bump(provider);
       return nemotronComplete(prompt, config, maxTokens);
     case 'groq':
-      return groqComplete(prompt, config, maxTokens);
+      return withModels('groq', config.groqModel, (m) =>
+        openAiComplete('Groq', 'https://api.groq.com/openai/v1/chat/completions', config.groqApiKey, m, prompt, maxTokens));
     case 'gemini':
-      return geminiComplete(prompt, config, maxTokens);
+      return withModels('gemini', config.geminiModel, (m) => geminiComplete(prompt, config, m, maxTokens));
     case 'cerebras':
-      return cerebrasComplete(prompt, config, maxTokens);
+      return withModels('cerebras', config.cerebrasModel, (m) =>
+        openAiComplete('Cerebras', 'https://api.cerebras.ai/v1/chat/completions', config.cerebrasApiKey, m, prompt, maxTokens));
     case 'anthropic':
-      return anthropicComplete(prompt, config, maxTokens);
+      return withModels('anthropic', config.anthropicModel, (m) => anthropicComplete(prompt, config, m, maxTokens));
   }
 }
 
-// Cerebras is OpenAI-compatible, so this mirrors the Groq adapter.
-async function cerebrasComplete(prompt: string, config: Config, maxTokens: number): Promise<string> {
-  const resp = await fetch('https://api.cerebras.ai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      authorization: `Bearer ${config.cerebrasApiKey}`,
-    },
-    body: JSON.stringify({
-      model: config.cerebrasModel,
-      temperature: 0.2,
-      max_tokens: maxTokens,
-      messages: [{ role: 'user', content: prompt }],
-    }),
+// Groq and Cerebras both speak the OpenAI chat format.
+async function openAiComplete(
+  name: string, url: string, key: string, model: string, prompt: string, maxTokens: number,
+): Promise<string> {
+  const reasons = /gpt-oss/.test(model);
+  const resp = await post(name, url, { authorization: `Bearer ${key}` }, {
+    model,
+    temperature: 0.2,
+    // Reasoning is billed from the same output budget, so a ceiling sized for
+    // the answer alone comes back empty.
+    max_tokens: reasons ? Math.max(maxTokens, 1500) : maxTokens,
+    ...(reasons ? { reasoning_effort: 'low' } : {}),
+    messages: [{ role: 'user', content: prompt }],
   });
-  if (!resp.ok) throw new LLMError(`Cerebras ${resp.status}: ${await resp.text()}`, resp.status, retryAfterMs(resp));
   const data: any = await resp.json();
   return data.choices?.[0]?.message?.content ?? '';
 }
 
-async function geminiComplete(prompt: string, config: Config, maxTokens: number): Promise<string> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${config.geminiModel}:generateContent`;
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-goog-api-key': config.geminiApiKey,
+async function geminiComplete(prompt: string, config: Config, model: string, maxTokens: number): Promise<string> {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  const resp = await post('Gemini', url, { 'x-goog-api-key': config.geminiApiKey }, {
+    contents: [{ parts: [{ text: prompt }] }],
+    generationConfig: {
+      temperature: 0.2,
+      // Thoughts share the output-token budget, so give generous headroom or
+      // they starve the actual answer and it comes back empty.
+      maxOutputTokens: Math.max(maxTokens, 2048),
     },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: {
-        temperature: 0.2,
-        // gemini-*-latest is a thinking model whose thoughts share the output-token
-        // budget (and it rejects thinkingBudget:0), so give generous headroom or the
-        // thoughts starve the actual answer and it comes back empty.
-        maxOutputTokens: Math.max(maxTokens, 2048),
-      },
-    }),
   });
-  if (!resp.ok) throw new LLMError(`Gemini ${resp.status}: ${await resp.text()}`, resp.status, retryAfterMs(resp));
   const data: any = await resp.json();
-  // A response can hold several parts (e.g. a thought part + the text part); join
-  // every part that carries text so we never drop the answer.
+  // A response can hold several parts; join every part that carries text so we
+  // never drop the answer.
   const parts = data.candidates?.[0]?.content?.parts ?? [];
   return parts.map((p: any) => p?.text ?? '').join('');
 }
 
-async function groqComplete(prompt: string, config: Config, maxTokens: number): Promise<string> {
-  const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      authorization: `Bearer ${config.groqApiKey}`,
-    },
-    body: JSON.stringify({
-      model: config.groqModel,
-      temperature: 0.2,
-      max_tokens: maxTokens,
-      messages: [{ role: 'user', content: prompt }],
-    }),
-  });
-  if (!resp.ok) throw new LLMError(`Groq ${resp.status}: ${await resp.text()}`, resp.status, retryAfterMs(resp));
-  const data: any = await resp.json();
-  return data.choices?.[0]?.message?.content ?? '';
-}
-
-async function anthropicComplete(prompt: string, config: Config, maxTokens: number): Promise<string> {
-  const resp = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-api-key': config.anthropicApiKey,
-      'anthropic-version': '2023-06-01',
-    },
-    body: JSON.stringify({
-      model: config.anthropicModel,
-      max_tokens: maxTokens,
-      messages: [{ role: 'user', content: prompt }],
-    }),
-  });
-  if (!resp.ok) throw new LLMError(`Anthropic ${resp.status}: ${await resp.text()}`, resp.status, retryAfterMs(resp));
+async function anthropicComplete(prompt: string, config: Config, model: string, maxTokens: number): Promise<string> {
+  const resp = await post(
+    'Anthropic',
+    'https://api.anthropic.com/v1/messages',
+    { 'x-api-key': config.anthropicApiKey, 'anthropic-version': '2023-06-01' },
+    { model, max_tokens: maxTokens, messages: [{ role: 'user', content: prompt }] },
+  );
   const data: any = await resp.json();
   return data.content?.[0]?.text ?? '';
 }
 
-// Nemotron 3 Ultra on NVIDIA's OpenAI-compatible endpoint.
-// Supports reasoning (thinking) mode — we stream and concatenate both
-// reasoning_content and content deltas so nothing is lost.
+// Nemotron on NVIDIA's OpenAI-compatible endpoint, streamed because thinking can
+// run long. Only `content` is returned: prepending the reasoning put stray braces
+// in front of the answer and broke the JSON parsing every caller does.
 async function nemotronComplete(prompt: string, config: Config, maxTokens: number): Promise<string> {
-  const resp = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      authorization: `Bearer ${config.nemotronApiKey}`,
-    },
-    body: JSON.stringify({
+  const resp = await post(
+    'Nemotron',
+    'https://integrate.api.nvidia.com/v1/chat/completions',
+    { authorization: `Bearer ${config.nemotronApiKey}` },
+    {
       model: config.nemotronModel,
       temperature: 1.0,
       top_p: 0.95,
-      max_tokens: Math.min(maxTokens, 16384),
+      max_tokens: Math.min(Math.max(maxTokens, 4096), 16384),
       messages: [{ role: 'user', content: prompt }],
-      extra_body: { chat_template_kwargs: { enable_thinking: true } },
+      chat_template_kwargs: { enable_thinking: true },
       stream: true,
-    }),
-  });
-  if (!resp.ok) throw new LLMError(`Nemotron ${resp.status}: ${await resp.text()}`, resp.status, retryAfterMs(resp));
-
-  const reader = resp.body?.getReader();
-  if (!reader) throw new Error('Nemotron: no response body');
+    },
+  );
+  if (!resp.body) throw new Error('Nemotron: no response body');
 
   const decoder = new TextDecoder();
-  let fullContent = '';
-  let fullReasoning = '';
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const chunk = decoder.decode(value, { stream: true });
-    for (const line of chunk.split('\n')) {
-      if (!line.startsWith('data: ')) continue;
-      const dataStr = line.slice(6).trim();
-      if (dataStr === '[DONE]') continue;
+  let buffer = '';
+  let content = '';
+  for await (const chunk of resp.body as unknown as AsyncIterable<Uint8Array>) {
+    buffer += decoder.decode(chunk, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? ''; // an event can be split across chunks
+    for (const line of lines) {
+      const data = line.startsWith('data: ') ? line.slice(6).trim() : '';
+      if (!data || data === '[DONE]') continue;
       try {
-        const parsed = JSON.parse(dataStr);
-        const delta = parsed.choices?.[0]?.delta;
-        if (!delta) continue;
-        if (delta.reasoning_content) fullReasoning += delta.reasoning_content;
-        if (delta.content) fullContent += delta.content;
+        content += JSON.parse(data).choices?.[0]?.delta?.content ?? '';
       } catch {
-        // ignore parse errors on partial chunks
+        // a malformed event costs one fragment, not the response
       }
     }
   }
-
-  // Prepend reasoning if present (helps with debugging & transparency)
-  return fullReasoning ? `<thinking>\n${fullReasoning}\n</thinking>\n\n${fullContent}` : fullContent;
+  return content;
 }

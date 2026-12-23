@@ -859,22 +859,6 @@
 
 /* Responsive */
 @media (max-width: 860px) {
-  .dsh-filter-bar {
-    overflow-x: auto;
-    flex-wrap: nowrap;
-    padding-bottom: var(--s1);
-    margin: 0 calc(var(--page-pad) * -1);
-    padding-left: var(--page-pad);
-    padding-right: var(--page-pad);
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-    mask-image: linear-gradient(to right, black 70%, transparent);
-  }
-
-  .dsh-filter-bar::-webkit-scrollbar {
-    display: none;
-  }
-
   .dsh-dropdown-trigger {
     min-width: 120px;
   }
@@ -897,17 +881,6 @@
   }
 }
 
-@media (max-width: 640px) {
-  .dsh-filter-group {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .dsh-pill-group {
-    flex: 1;
-    justify-content: center;
-  }
-}
 
 .dsh-loc-pin {
   color: var(--faint);
@@ -1550,4 +1523,54 @@
 
 @media (prefers-reduced-motion: reduce) {
   .dsh-bar.is-known i { transition: none; }
+}
+
+/* ---- more filters ---- */
+.dsh-more-panel {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  flex-basis: 100%;
+  padding-top: 10px;
+}
+.dsh-more-field {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+.dsh-more-search {
+  flex: 1 1 220px;
+}
+.dsh-more-field input,
+.dsh-more-field select {
+  min-height: 36px;
+  padding: 0 10px;
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-color: color-mix(in srgb, currentColor 22%, transparent);
+  border-radius: 8px;
+}
+.dsh-more-field option {
+  color: #111;
+  background: #fff;
+}
+
+/* Phones: the filters wrap. As one scrolling strip they overlapped each other and
+   clipped their own dropdown menus. Not pinned, so the height costs nothing. */
+@media (max-width: 640px) {
+  .dsh-console {
+    position: static;
+  }
+  .dsh-console-in {
+    flex-wrap: wrap;
+    overflow: visible;
+    margin-right: 0;
+    padding-right: 0;
+  }
+  .dsh-filter-bar {
+    gap: 8px;
+  }
 }

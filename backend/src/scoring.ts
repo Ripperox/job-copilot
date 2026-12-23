@@ -72,6 +72,8 @@ A capable engineer is hired across adjacent stacks all the time — don't demand
 
 MOST IMPORTANT RULE — experience level: the candidate has at most ${profile.maxYoE ?? 3} years of experience. If the role is senior/lead/principal/staff/managerial, or requires more than ${profile.maxYoE ?? 3} years, score it BELOW 25 no matter how well the skills match, and say so in the reason. Only give 80+ to roles a candidate with ${profile.maxYoE ?? 3} years could realistically be hired for (junior / associate / mid-level).
 
+LOCATION: if the role is restricted to a country or city the candidate did not list (for example "Remote, US" or a foreign office), score it BELOW 40 and say so. Worldwide remote is fine.
+
 CANDIDATE
 Roles wanted: ${profile.roles.join(', ') || 'n/a'}
 Max years of experience: ${profile.maxYoE ?? 3}
@@ -132,6 +134,12 @@ const HEURISTIC_MAX = 68;
 /** Floor for a plausible role, so a good job is never invisible merely because
  *  it words itself differently from the profile. */
 const HEURISTIC_BASE = 22;
+
+/** Marks a score no model has read, so a later run knows to upgrade it. */
+export const KEYWORD_ONLY = 'Keyword match only';
+
+export const isKeywordOnly = (reason: string | null | undefined): boolean =>
+  !reason || reason.startsWith(KEYWORD_ONLY);
 
 function hasWord(haystack: string, term: string): boolean {
   const t = term.trim().toLowerCase();
@@ -206,8 +214,8 @@ export function heuristicScore(job: Job, profile: Profile): ScoreResult {
   // Say plainly that no model read this, so a thin reason is not mistaken for a
   // considered judgement.
   const reason = why.length
-    ? `Keyword match only — ${why.join(', ')}. Not read by a model.`
-    : 'Keyword match only — no strong overlap with your profile. Not read by a model.';
+    ? `${KEYWORD_ONLY} — ${why.join(', ')}. Not read by a model.`
+    : `${KEYWORD_ONLY} — no strong overlap with your profile. Not read by a model.`;
 
   return { score, reason: reason.slice(0, 300), cvVariant };
 }

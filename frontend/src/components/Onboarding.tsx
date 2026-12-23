@@ -240,9 +240,9 @@ export default function Onboarding({
                 )}
                 {isDone && (
                   <p className="ob-state">
-                    {step.id === 'resume' && `Saved · <span className="u-num">${setup.resumeChars.toLocaleString()}</span> chars`}
-                    {step.id === 'key' && setup.provider && `${setup.provider} key saved · <span className="u-mono">${setup.keyMask ?? 'stored'}</span>`}
-                    {step.id === 'matches' && `<span className="u-num">${setup.jobCount.toLocaleString()}</span> postings in your pipeline`}
+                    {step.id === 'resume' && <>Saved · <span className="u-num">{setup.resumeChars.toLocaleString()}</span> chars</>}
+                    {step.id === 'key' && setup.provider && <>{setup.provider} key saved · <span className="u-mono">{setup.keyMask ?? 'stored'}</span></>}
+                    {step.id === 'matches' && <><span className="u-num">{setup.jobCount.toLocaleString()}</span> open postings collected</>}
                   </p>
                 )}
               </div>

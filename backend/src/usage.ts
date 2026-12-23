@@ -51,8 +51,8 @@ export function quotas(): Quota[] {
     // ---- scoring models ----
     {
       name: 'groq', label: 'Groq', kind: 'model', window: 'day',
-      limit: envLimit('GROQ_DAILY_LIMIT', 1_000),
-      note: 'Free tier, per model. Groq also caps tokens per minute, which bites first on long postings.',
+      limit: envLimit('GROQ_DAILY_LIMIT', 200),
+      note: 'Free tier: 100 a day on each of two models. Groq also caps tokens per minute, which bites first on long postings.',
     },
     {
       name: 'gemini', label: 'Gemini', kind: 'model', window: 'day',

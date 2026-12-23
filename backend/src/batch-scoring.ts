@@ -7,6 +7,8 @@ import {
   terminalReason,
   llmProviderChain,
   configForProvider,
+  LLMError,
+  MAX_WAIT_MS,
   LLMProvider,
 } from './llm';
 import { ScoreResult, gateJob, heuristicScore, scoreWithLLM } from './scoring';
@@ -29,14 +31,15 @@ import { ScoreResult, gateJob, heuristicScore, scoreWithLLM } from './scoring';
 // Per-job description budget inside a batch. Much shorter than the 4000 chars a
 // single-job prompt uses: enough to judge fit, small enough that 50 jobs fit in
 // one request.
-const BATCH_DESC_CHARS = 1200;
+const BATCH_DESC_CHARS = 1000;
 
 // Batch sizes are provider-shaped, because the binding limit differs:
 //   gemini    — request-limited (20/day free), so bigger is strictly better...
 //               but its reasoning tokens truncate very large batches (measured
 //               2026-08-04: 50 jobs came back with only 6 complete objects).
 //               25 still covers ~500 jobs/day within 20 requests.
-//   groq      — token-limited (12k tokens/min), so batch small enough to fit
+//   groq      — token-limited (8k tokens/min per model, measured 2026-12-23),
+//               and the résumé alone is ~1.5k, so batches must stay small
 //   anthropic — comfortable either way
 const BATCH_SIZE: Record<string, number> = {
   // Cerebras has the most daily capacity but caps context near 8k tokens on the
@@ -44,13 +47,14 @@ const BATCH_SIZE: Record<string, number> = {
   // requests/day means request count is not the scarce resource there.
   cerebras: 8,
   gemini: 25,
-  groq: 20,
+  groq: 12,
   anthropic: 30,
   heuristic: 0,
 };
 
 // Gap between batches so a token-per-minute limit is not tripped by back-to-back
-// requests. Groq's 12k TPM is the tight one.
+// requests. Groq's per-minute token cap is the tight one; when it
+// trips anyway, the batch waits out the retry-after rather than giving up.
 const PACING_MS: Record<string, number> = {
   // 30 requests/minute on the free tier.
   cerebras: 2200,
@@ -262,6 +266,15 @@ async function scoreBatchWithFallbacks(
     // Retire this provider and hand the SAME batch to the next one; the chain
     // only advances, so this can recurse at most once per configured provider.
     if (isTerminalForRun(e)) {
+      // A per-minute limit clears by itself. Retiring the provider for it threw
+      // away a working key and left most of the run keyword-scored. Waits are
+      // bounded by the run's request budget, since each retry spends one.
+      const wait = e instanceof LLMError && e.status === 429 ? e.retryAfterMs : undefined;
+      if (wait !== undefined && wait <= MAX_WAIT_MS) {
+        await sleep(wait + 500);
+        await scoreBatchWithFallbacks(batch, profile, chain, out, depth);
+        return;
+      }
       if (chain.retire(e)) {
         await scoreBatchWithFallbacks(batch, profile, chain, out, 0);
       } else {
@@ -330,8 +343,11 @@ async function scoreIndividually(
       // chain can move on instead of every remaining job making its own doomed
       // call to a provider that has already said no.
       if (isTerminalForRun(e)) {
-        if (chain.retire(e) && chain.spend()) {
-          // Same job, next provider. The chain only advances, so this terminates.
+        const wait = e instanceof LLMError && e.status === 429 ? e.retryAfterMs : undefined;
+        const short = wait !== undefined && wait <= MAX_WAIT_MS;
+        if (short) await sleep(wait + 500);
+        if ((short || chain.retire(e)) && chain.spend()) {
+          // Same job, once more: after the wait, or on the next provider.
           out.llmRequests++;
           try {
             const r = await scoreWithLLMOrThrow(job, profile, chain.config());
@@ -394,6 +410,8 @@ Scoring guide (apply to EACH job independently):
 A capable engineer is hired across adjacent stacks all the time — don't demand an exact tech match.
 
 MOST IMPORTANT RULE — experience level: the candidate has at most ${profile.maxYoE ?? 3} years of experience. If a role is senior/lead/principal/staff/managerial, or requires more than ${profile.maxYoE ?? 3} years, score it BELOW 25 no matter how well the skills match, and say so in the reason.
+
+LOCATION: if the role is restricted to a country or city the candidate did not list (for example "Remote, US" or a foreign office), score it BELOW 40 and say so. Worldwide remote is fine.
 
 CANDIDATE
 Roles wanted: ${profile.roles.join(', ') || 'n/a'}

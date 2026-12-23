@@ -21,7 +21,7 @@ export const config = {
   adzunaCountry: process.env.ADZUNA_COUNTRY || 'in',
   // Groq (free, fast, OpenAI-compatible) — preferred when set.
   groqApiKey: process.env.GROQ_API_KEY || '',
-  groqModel: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+  groqModel: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
   anthropicApiKey: process.env.ANTHROPIC_API_KEY || '',
   anthropicModel: process.env.ANTHROPIC_MODEL || 'claude-haiku-4-5-20251001',
   // Google Gemini — measured 2026-08-04: only ~20 requests/day free on
@@ -32,7 +32,7 @@ export const config = {
   // which is why it is preferred. Free-tier context is capped near 8k tokens,
   // so batches sent to it are deliberately smaller.
   cerebrasApiKey: process.env.CEREBRAS_API_KEY || '',
-  cerebrasModel: process.env.CEREBRAS_MODEL || 'llama-3.3-70b',
+  cerebrasModel: process.env.CEREBRAS_MODEL || 'gpt-oss-120b',
   // NVIDIA Nemotron 3 Ultra — OpenAI-compatible endpoint on integrate.api.nvidia.com.
   // Supports reasoning (thinking) mode and large context (128k).
   nemotronApiKey: process.env.NEMOTRON_API_KEY || '',
@@ -68,8 +68,8 @@ export const config = {
   // it is a scrape target in targets.ts instead of a board here.
   greenhouseBoards: list(
     process.env.GREENHOUSE_BOARDS,
-    'phonepe,groww,druva,postman,turing,mongodb,databricks,rubrik,adyen,bitgo,gitlab,mercury,vercel,'+
-    'tailscale,planetscale,clickhouse,temporaltechnologies,'+
+    'groww,druva,turing,mongodb,databricks,rubrik,adyen,bitgo,gitlab,mercury,vercel,'+
+    'tailscale,planetscale,'+
     // --- added 2026-08-12: quant, HFT and fintech ---
     'towerresearchcapital,'+          // 79
     'gravitonresearchcapital,'+       // 21
@@ -79,12 +79,14 @@ export const config = {
     'imc,'+                           // 165
     'arcesiumllc,'+                   // 35
     'razorpaysoftwareprivatelimited,'+// 21
-    'inmobi',                         // 68
+    'inmobi,'+                        // 68
+    // --- added 2026-12-23, each with open engineering roles in India that day ---
+    'okta,zscaler,hackerrank,stripe,twilio,sigmoid,samsara,toast,coinbase,glance',
   ),
-  leverBoards: list(process.env.LEVER_BOARDS, 'meesho,porter,zeta,mindtickle,cred'),
+  leverBoards: list(process.env.LEVER_BOARDS, 'meesho,porter,zeta,mindtickle,cred,hevodata,paytm,fampay,nium'),
   ashbyBoards: list(
     process.env.ASHBY_BOARDS,
-    'supabase,linear,railway,neon,sentilink,atlan,navi,incident,zapier,ramp,plaid,alchemy,anyscale',
+    'clickhouse,temporal,sarvam,signoz,snowflake,lyzr,smallest,supabase,linear,railway,neon,sentilink,atlan,navi,incident,zapier,ramp,plaid,alchemy,anyscale',
   ),
 
   // ---- Web scraping (company career pages) ----
@@ -120,7 +122,8 @@ export const config = {
   // and a run that long does not survive a free-tier host. 4 pages is ~60-90s.
   // Budget check: 4 pages x 8 runs/day = 32 Firecrawl credits/day, ~960/month,
   // just inside the 1,000/month free allowance.
-  // Cap on how many jobs one run will score.
+  // Cap on how many jobs one run sends to the MODEL. Everything else still gets
+  // a keyword score immediately; the best keyword matches are read first.
   //
   // Scoring and career-page extraction draw on the SAME daily LLM budget, and
   // scoring wins by volume: importing the ATS boards queued 790 jobs, burned
@@ -131,7 +134,7 @@ export const config = {
   // available nowhere else; scoring needs hundreds and degrades gracefully to
   // keyword matching. Capping the run leaves headroom for extraction and
   // spreads a large import over several ticks instead of starving everything.
-  maxScorePerRun: Number(process.env.MAX_SCORE_PER_RUN ?? 150),
+  maxScorePerRun: Number(process.env.MAX_SCORE_PER_RUN ?? 120),
   scrapeMaxPagesPerRun: Number(process.env.SCRAPE_MAX_PAGES_PER_RUN ?? 4),
 
   // ---- Auth ----

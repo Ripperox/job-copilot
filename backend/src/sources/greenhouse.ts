@@ -1,5 +1,6 @@
 import { Job } from '../types';
 import { filterOpenToIndia, companyFromToken } from './ats-filter';
+import { pooled } from './pool';
 
 // Greenhouse public job-board API (no key required).
 // Docs: https://developers.greenhouse.io/job-board.html
@@ -40,22 +41,25 @@ async function fetchBoard(token: string): Promise<Job[]> {
       description: job.content ? stripHtml(String(job.content)) : '',
       url: job.absolute_url || '',
       salary: null,
-      postedAt: job.updated_at || null,
+      postedAt: job.first_published || job.updated_at || null,
       createdAt: now,
     }),
   );
 }
 
 export async function fetchGreenhouseJobs(boards: string[]): Promise<Job[]> {
-  const results = await Promise.all(
-    boards.map(async (token) => {
+  // Filtered per board, a few at a time: some boards are tens of MB with
+  // descriptions, and holding all of them at once is too much for a small host.
+  const results = await pooled(
+    boards.map((token) => async () => {
       try {
-        return await fetchBoard(token);
+        return filterOpenToIndia(await fetchBoard(token));
       } catch (e) {
         console.error(`Greenhouse board "${token}" failed:`, e);
         return [] as Job[];
       }
     }),
+    6,
   );
-  return filterOpenToIndia(results.flat());
+  return results.flat();
 }

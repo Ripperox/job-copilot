@@ -24,23 +24,24 @@ export function formatElapsed(totalSeconds: number): string {
 const STEPS: Record<'fetching' | 'rescoring', string[]> = {
   fetching: [
     'Reading every job source for new postings',
-    'Scoring each new posting against your profile',
+    'Ranking each new posting by keyword, then handing the best to the model',
   ],
-  rescoring: ['Re-scoring every job in the pool against your current profile'],
+  rescoring: ['The model is reading your best matches and writing a verdict for each'],
 }
 
 // Said out loud so a long wait never looks like a hang. Thresholds describe our
 // own request — never a guess at which stage the server is on.
 function reassurance(phase: 'fetching' | 'rescoring', secs: number): string {
+  if (phase === 'rescoring') {
+    return 'New scores appear as they land, so you can start reading now. A free key works through roughly 12 to 24 jobs a minute, and this carries on if you close the tab.'
+  }
   if (secs > 180) {
     return 'This is unusually slow, but the request is still open. Leave the tab in the background — it will either land or tell you it failed.'
   }
   if (secs > 90) {
     return 'Taking longer than usual. Still connected and still running; a big batch of new postings can take a few minutes to score.'
   }
-  return phase === 'fetching'
-    ? 'The server answers once, at the end, so nothing will move until it lands. Usually about a minute.'
-    : 'How long this takes depends on the size of your pool. Usually under a minute.'
+  return 'The server answers once, at the end, so nothing will move until it lands. Usually about a minute.'
 }
 
 export default function DashRunPanel({
@@ -106,7 +107,7 @@ export default function DashRunPanel({
           className="dsh-btn"
           onClick={onRescore}
           disabled={running || !canRescore}
-          title="Score every job you already have against your current profile — worth doing after editing your profile or adding an API key"
+          title="Score the jobs you already have against your current profile — worth doing after editing your profile or adding an API key"
         >
           {phase === 'rescoring' ? 'Re-scoring…' : 'Re-score'}
         </button>
@@ -124,7 +125,7 @@ export default function DashRunPanel({
           <div className="dsh-prog-head">
             <span className="live-dot" aria-hidden="true" />
             <span className="dsh-prog-t">
-              {phase === 'fetching' ? 'Fetching and scoring' : 'Re-scoring your pool'}
+              {phase === 'fetching' ? 'Fetching and scoring' : 'Reading your best matches'}
             </span>
             <span className="dsh-prog-time" aria-hidden="true">
               {formatElapsed(secs)} elapsed
